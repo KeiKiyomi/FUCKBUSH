@@ -1,4 +1,5 @@
 using System.Numerics;
+using Content.Shared._RMC14.Repairable;
 using Content.Shared.CMU14.Fob;
 using Content.Shared.Audio;
 using Content.Shared.Damage.Systems;
@@ -9,6 +10,7 @@ using Content.Shared.Examine;
 using Content.Shared.Hands.EntitySystems;
 using Content.Shared.Interaction;
 using Content.Shared.Item;
+using Content.Shared.Item.ItemToggle;
 using Content.Shared.Light.Components;
 using Content.Shared.Light.EntitySystems;
 using Content.Shared.Mobs;
@@ -17,6 +19,7 @@ using Content.Shared.Physics;
 using Content.Shared.Popups;
 using Content.Shared.Stacks;
 using Content.Shared.Stunnable;
+using Content.Shared.Weapons.Melee.Events;
 using Content.Shared.Tools.Components;
 using Content.Shared.Tools.Systems;
 using Robust.Shared.Containers;
@@ -24,7 +27,6 @@ using Robust.Shared.Map.Components;
 using Robust.Shared.Physics;
 using Robust.Shared.Physics.Components;
 using Robust.Shared.Physics.Events;
-using Robust.Shared.Physics.Systems;
 using Robust.Shared.Timing;
 
 namespace Content.Server.CMU14.Fob;
@@ -34,7 +36,7 @@ public sealed partial class CMUFobEquipmentSystem : EntitySystem
 {
     [Dependency] private SharedAmbientSoundSystem _ambient = default!;
     [Dependency] private SharedAppearanceSystem _appearance = default!;
-    [Dependency] private CollisionWakeSystem _collisionWake = default!;
+    [Dependency] private CMUFobCollisionSystem _collision = default!;
     [Dependency] private SharedContainerSystem _containers = default!;
     [Dependency] private CMUFobInteractionSystem _controls = default!;
     [Dependency] private DamageableSystem _damage = default!;
@@ -46,7 +48,6 @@ public sealed partial class CMUFobEquipmentSystem : EntitySystem
     [Dependency] private EntityLookupSystem _lookup = default!;
     [Dependency] private SharedMapSystem _map = default!;
     [Dependency] private CMUFobMapSystem _sites = default!;
-    [Dependency] private SharedPhysicsSystem _physics = default!;
     [Dependency] private SharedPopupSystem _popup = default!;
     [Dependency] private CMUFobReserveSystem _reserve = default!;
     [Dependency] private SharedRoofSystem _roof = default!;
@@ -55,6 +56,10 @@ public sealed partial class CMUFobEquipmentSystem : EntitySystem
     [Dependency] private IGameTiming _timing = default!;
     [Dependency] private SharedToolSystem _tools = default!;
     [Dependency] private SharedTransformSystem _transform = default!;
+    [Dependency] private ItemToggleSystem _toggle = default!;
+    [Dependency] private RMCRepairableSystem _repairable = default!;
+
+    private const int FenceRepairFuel = 2;
     private TimeSpan _nextUpdate;
     private readonly HashSet<Entity<PhysicsComponent>> _obstacles = new();
     private const string Wrench = "Anchoring";
@@ -68,13 +73,30 @@ public sealed partial class CMUFobEquipmentSystem : EntitySystem
         SubscribeLocalEvent<CMUFobEquipmentComponent, DoAfterAttemptEvent<CMUFobEquipmentDoAfterEvent>>(OnAttempt);
         SubscribeLocalEvent<CMUFobEquipmentComponent, GettingPickedUpAttemptEvent>(OnPickup);
         SubscribeLocalEvent<CMUFobEquipmentComponent, ExaminedEvent>(OnExamined);
+        SubscribeLocalEvent<CMUFobEquipmentComponent, AttackedEvent>(OnMeleeContact);
         SubscribeLocalEvent<CMUFobEquipmentComponent, StartCollideEvent>(OnCollide);
         SubscribeLocalEvent<CMUFobEquipmentComponent, DamageChangedEvent>(OnDamage);
         SubscribeLocalEvent<CMUFobEquipmentComponent, ComponentShutdown>(OnShutdown);
         SubscribeLocalEvent<CMUFobEquipmentComponent, MapInitEvent>(OnMapInit);
+        SubscribeLocalEvent<CMUFobEquipmentComponent, AnchorStateChangedEvent>(OnAnchorChanged);
     }
 
-    private void OnMapInit(Entity<CMUFobEquipmentComponent> ent, ref MapInitEvent args) => UpdateVisuals(ent);
+    private void OnMapInit(Entity<CMUFobEquipmentComponent> ent, ref MapInitEvent args)
+    {
+        UpdateDeploymentCollision(ent);
+        UpdateVisuals(ent);
+    }
+
+    private void OnAnchorChanged(Entity<CMUFobEquipmentComponent> ent, ref AnchorStateChangedEvent args)
+    {
+        if (!args.Anchored)
+        {
+            ent.Comp.Deployed = false;
+            ent.Comp.Network = null;
+        }
+        UpdateDeploymentCollision(ent);
+        UpdateVisuals(ent);
+    }
 
     private bool AtSite(Entity<CMUFobEquipmentComponent> ent, out Entity<CMUFobNetworkComponent> bank)
     {
@@ -92,6 +114,17 @@ public sealed partial class CMUFobEquipmentSystem : EntitySystem
     public bool IsPowered(Entity<CMUFobEquipmentComponent> ent)
         => ent.Comp.Deployed && Transform(ent).Anchored && AtSite(ent, out var bank)
            && _reserve.IsActive(bank) && _controls.HasOperationalControl(bank);
+
+    public bool HasPoweredSensor(EntityUid network)
+    {
+        var sensors = EntityQueryEnumerator<CMUFobEquipmentComponent>();
+        while (sensors.MoveNext(out var uid, out var comp))
+        {
+            if (comp.Kind == CMUFobEquipmentKind.Sensor && comp.Network == network && IsPowered((uid, comp)))
+                return true;
+        }
+        return false;
+    }
 
     public bool CanSense(EntityUid network, EntityUid target)
         => TryGetSpottingSensor(network, target, out _);
@@ -158,6 +191,17 @@ public sealed partial class CMUFobEquipmentSystem : EntitySystem
             if (_reserve.GetRemaining(bank) >= bank.Comp.Capacity) return "cmu-fob-generator-full";
             return AtSite(ent, out _) ? null : "cmu-fob-placement-range";
         }
+        if (ev.Repair)
+        {
+            if (ent.Comp.Kind != CMUFobEquipmentKind.Fence || !ent.Comp.Deployed || !AtSite(ent, out _))
+                return "cmu-fob-fence-deploy-to-repair";
+            if (_damage.GetTotalDamage(ent.Owner) <= 0)
+                return "cmu-fob-fence-undamaged";
+            if (tool is not { } welder || !_hands.TryGetActiveItem(user, out var activeTool) || activeTool != welder
+                || !HasComp<BlowtorchComponent>(welder) || !_toggle.IsActivated(welder))
+                return "cmu-fob-fence-welder-required";
+            return null;
+        }
         if (ev.Deploy == ent.Comp.Deployed) return "cmu-fob-equipment-work-denied";
         if (!ev.Deploy && bank.Comp.State is CMUFobReserveState.Starting or CMUFobReserveState.Active)
             return "cmu-fob-support-off-required";
@@ -186,12 +230,22 @@ public sealed partial class CMUFobEquipmentSystem : EntitySystem
         return null;
     }
 
+    private CMUFobEquipmentDoAfterEvent GetWork(Entity<CMUFobEquipmentComponent> ent, EntityUid? tool, bool generator = false)
+        => new()
+        {
+            Deploy = !ent.Comp.Deployed,
+            Generator = generator,
+            Repair = ent.Comp.Kind == CMUFobEquipmentKind.Fence && tool is { } used && HasComp<BlowtorchComponent>(used),
+        };
+
     public bool TryStartWork(Entity<CMUFobEquipmentComponent> ent, EntityUid user, EntityUid? tool, bool generator = false)
     {
-        var ev = new CMUFobEquipmentDoAfterEvent { Deploy = !ent.Comp.Deployed, Generator = generator };
+        var ev = GetWork(ent, tool, generator);
         if (_doAfter.IsRunning(ent.Comp.Work) || !CanWork(ent, user, tool, ev)) return false;
+        if (ev.Repair && tool is { } welder && !_repairable.UseFuel(welder, user, FenceRepairFuel, attempt: true))
+            return false;
         ent.Comp.Charging = generator;
-        var started = _doAfter.TryStartDoAfter(new DoAfterArgs(EntityManager, user, TimeSpan.FromSeconds(generator ? 10 : 5), ev, ent, ent, tool)
+        var started = _doAfter.TryStartDoAfter(new DoAfterArgs(EntityManager, user, TimeSpan.FromSeconds(generator ? 10 : ev.Repair ? 4 : 5), ev, ent, ent, tool)
         {
             BreakOnMove = true, BreakOnDamage = true, BreakOnHandChange = true, NeedHand = true,
             AttemptFrequency = AttemptFrequency.EveryTick,
@@ -206,10 +260,11 @@ public sealed partial class CMUFobEquipmentSystem : EntitySystem
     private void OnTool(Entity<CMUFobEquipmentComponent> ent, ref InteractUsingEvent args)
     {
         if (args.Handled || !_reserve.Enabled) return;
-        if (!_tools.HasQuality(args.Used, Wrench) && !_tools.HasQuality(args.Used, Cutters)) return;
+        var work = GetWork(ent, args.Used);
+        if (!work.Repair && !_tools.HasQuality(args.Used, Wrench) && !_tools.HasQuality(args.Used, Cutters)) return;
         args.Handled = true;
         var reason = _doAfter.IsRunning(ent.Comp.Work) ? "cmu-fob-equipment-busy"
-            : GetWorkFailure(ent, args.User, args.Used, new CMUFobEquipmentDoAfterEvent { Deploy = !ent.Comp.Deployed });
+            : GetWorkFailure(ent, args.User, args.Used, work);
         if (reason != null)
             _popup.PopupEntity(Loc.GetString(reason), ent, args.User);
         else if (!TryStartWork(ent, args.User, args.Used))
@@ -235,7 +290,7 @@ public sealed partial class CMUFobEquipmentSystem : EntitySystem
 
     private void OnFinished(Entity<CMUFobEquipmentComponent> ent, ref CMUFobEquipmentDoAfterEvent args)
     {
-        if (args.Handled) return;
+        if (args.Handled || ent.Comp.Work != args.DoAfter.Id) return;
         args.Handled = true;
         ent.Comp.Work = null;
         ent.Comp.Charging = false;
@@ -245,7 +300,15 @@ public sealed partial class CMUFobEquipmentSystem : EntitySystem
             UpdateVisuals(ent);
             return;
         }
-        if (args.Generator)
+        if (args.Repair)
+        {
+            if (args.Used is not { } welder || !_repairable.UseFuel(welder, args.User, FenceRepairFuel))
+                return;
+            _damage.HealEvenly(ent.Owner, -60, origin: args.User);
+            _effects.Play(ent, CMUFobPresentationCue.Repair);
+            _popup.PopupEntity(Loc.GetString("cmu-fob-fence-repaired"), ent, args.User);
+        }
+        else if (args.Generator)
         {
             if (!_reserve.TryUseBackup(bank)) return;
             ent.Comp.Spent = true;
@@ -294,11 +357,9 @@ public sealed partial class CMUFobEquipmentSystem : EntitySystem
 
     private void UpdateDeploymentCollision(Entity<CMUFobEquipmentComponent> ent)
     {
-        // Portable items may stop colliding when asleep; deployed structures must stay in the broadphase.
-        _collisionWake.SetEnabled(ent, !ent.Comp.Deployed);
-        if (TryComp<FixturesComponent>(ent, out var fixtures))
-            foreach (var fixture in fixtures.Fixtures.Values)
-                _physics.SetHard(ent, fixture, ent.Comp.Deployed && ent.Comp.Kind != CMUFobEquipmentKind.Sensor);
+        var layer = CollisionGroup.MidImpassable | CollisionGroup.LowImpassable;
+        _collision.SetBlocking(ent, ent.Comp.Deployed && Transform(ent).Anchored
+            && ent.Comp.Kind != CMUFobEquipmentKind.Sensor, layer);
     }
 
     private void OnPickup(Entity<CMUFobEquipmentComponent> ent, ref GettingPickedUpAttemptEvent args)
@@ -310,7 +371,20 @@ public sealed partial class CMUFobEquipmentSystem : EntitySystem
     {
         if (!args.DamageIncreased) return;
         _doAfter.Cancel(ent.Comp.Work);
-        if (args.Origin is { } attacker && _interaction.InRangeUnobstructed(ent.Owner, attacker, 1.5f)) Shock(ent, attacker);
+        // Explosions can outlive their source entity, and damage handlers can delete the equipment.
+        if (args.Origin is { } attacker
+            && TryComp<TransformComponent>(ent, out var equipmentTransform)
+            && TryComp<TransformComponent>(attacker, out var attackerTransform)
+            && _interaction.InRangeUnobstructed((ent.Owner, equipmentTransform), (attacker, attackerTransform), 1.5f))
+            Shock(ent, attacker);
+    }
+
+    private void OnMeleeContact(Entity<CMUFobEquipmentComponent> ent, ref AttackedEvent args)
+    {
+        // Melee already checked reach and sight to the fence. A claw on the mesh conducts
+        // even if the attacker's center is farther away, including on the blow that opens a breach.
+        if (args.Used == args.User)
+            Shock(ent, args.User);
     }
 
     private void OnCollide(Entity<CMUFobEquipmentComponent> ent, ref StartCollideEvent args) => Shock(ent, args.OtherEntity);
@@ -335,6 +409,8 @@ public sealed partial class CMUFobEquipmentSystem : EntitySystem
             : IsPowered(ent) ? "cmu-fob-equipment-powered" : "cmu-fob-equipment-unpowered",
             ("tool", Loc.GetString(ent.Comp.Kind == CMUFobEquipmentKind.Fence
                 ? "cmu-fob-tool-cutters" : "cmu-fob-tool-wrench"))));
+        if (_reserve.Enabled && args.IsInDetailsRange && ent.Comp.Kind == CMUFobEquipmentKind.Fence && ent.Comp.Deployed)
+            args.PushMarkup(Loc.GetString("cmu-fob-fence-maintenance", ("damage", (int) _damage.GetTotalDamage(ent.Owner))));
     }
 
     private void UpdateVisuals(Entity<CMUFobEquipmentComponent> ent)

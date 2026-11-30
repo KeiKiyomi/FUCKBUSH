@@ -1,5 +1,6 @@
 using Content.Server.NPC.Systems;
 using Content.Server.Humanoid;
+using Content.Server.CMU14.Weapons.Ranged;
 using Content.Shared.CMU14.Xenomorphs.Pathogen.MycotoxinInject;
 using Content.Shared.CMU14.Xenomorphs.Pathogen.Walker;
 using Content.Shared._RMC14.Xenonids.Hive;
@@ -65,6 +66,7 @@ public sealed partial class CMUPathogenWalkerSystem : EntitySystem
     [Dependency] private MindSystem _mind = default!;
     [Dependency] private HumanoidOrganAppearanceSystem _humanoidAppearance = default!;
     [Dependency] private SkillsSystem _skills = default!;
+    [Dependency] private CMUHostileIFFSystem _hostileIFF = default!;
 
     private static readonly ProtoId<NpcFactionPrototype> WalkerFaction = "CMU14PathogenWalker";
     private static readonly ProtoId<DamageGroupPrototype> BruteGroup = "Brute";
@@ -100,21 +102,32 @@ public sealed partial class CMUPathogenWalkerSystem : EntitySystem
 
         var walker = EnsureComp<CMUPathogenWalkerComponent>(target);
 
-        var hives = EntityQueryEnumerator<HiveComponent, MetaDataComponent>();
-        while (hives.MoveNext(out var hiveUid, out _, out var meta))
+        // walkers join whoever injected them, a corrupted neo made prime walkers before
+        if (_hive.GetHive(injector) is { } injectorHive)
         {
-            if (meta.EntityPrototype?.ID != "CMUPathogenHive")
-                continue;
+            _hive.SetHive(target, injectorHive.Owner);
+            walker.Hive = injectorHive.Owner;
+        }
+        else
+        {
+            var hives = EntityQueryEnumerator<HiveComponent, MetaDataComponent>();
+            while (hives.MoveNext(out var hiveUid, out _, out var meta))
+            {
+                if (meta.EntityPrototype?.ID != "CMUPathogenHive")
+                    continue;
 
-            _hive.SetHive(target, hiveUid);
-            walker.Hive = hiveUid;
-            break;
+                _hive.SetHive(target, hiveUid);
+                walker.Hive = hiveUid;
+                break;
+            }
         }
 
         RemComp<CMUOrganBlindnessComponent>(target);
         RemComp<CMUOrganVisionImpairmentComponent>(target);
 
         _faction.AddFaction(target, WalkerFaction);
+        // the dogtag IFF came along otherwise and the walker's old side shot straight through it
+        _hostileIFF.StripIFF(target);
         // Reanimatable hosts like monkeys can lack the language component entirely.
         EnsureComp<LanguageComponent>(target);
         _language.SetExclusiveLanguage(target, "Pathogen");
